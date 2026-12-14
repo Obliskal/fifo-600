@@ -65,6 +65,11 @@ main { margin: var(--top) 0 0 var(--side); padding: 22px 26px 60px; min-height: 
 #composite { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block;
              opacity: 0; transition: opacity .9s; }
 #composite.ready { opacity: 1; }
+/* the page being scanned, drawn over the whole memory once it is ready */
+#pagegraph { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity .6s; }
+#pagegraph.ready { opacity: 1; }
+#scanlabel { position: absolute; right: 10px; top: 8px; padding: 1px 6px; background: rgba(0, 0, 0, .55); color: #fff; }
+#scanlabel:empty { display: none; }
 #playhead { position: absolute; top: 0; bottom: 0; left: 0; width: 1px; background: var(--red);
             box-shadow: 0 0 6px 1px rgba(255, 26, 26, .55); will-change: transform; }
 #pulse { position: absolute; left: 10px; top: 8px; padding: 1px 6px; background: var(--red); color: #fff;
@@ -78,13 +83,13 @@ main { margin: var(--top) 0 0 var(--side); padding: 22px 26px 60px; min-height: 
 .captures { display: grid; grid-template-columns: repeat(12, 1fr); gap: 8px; margin: 46px 0 40px 52px; }
 @media (max-width: 1180px) { .captures { grid-template-columns: repeat(6, 1fr); gap: 12px 10px; } }
 .cap { display: block; min-width: 0; }
-.cap img, .cap video { display: block; width: 100%; aspect-ratio: 2 / 3; object-fit: cover; background: #0b0b0b;
-           border: 1px solid var(--line); }
-.cap:hover img, .cap:hover video { border-color: #fff; }
+.cap:hover .screen { border-color: #fff; }
+/* the scanner's red line, read down each page in step with the line across the graph */
 .cap span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim);
             margin-top: 3px; font-size: 10px; }
-.cap span.host { text-transform: none; color: var(--text); }
-.cap.failed span.state, .cap.blocked span.state { color: var(--red); }
+.cap span.url { text-transform: none; color: var(--text); }
+.cap span.act { display: inline; }
+.cap.blocked span.act { color: var(--red); }
 
 /* the bots */
 .table { margin-left: 52px; overflow-x: auto; }
@@ -119,13 +124,13 @@ main { margin: var(--top) 0 0 var(--side); padding: 22px 26px 60px; min-height: 
 .wall.n12 { grid-template-columns: repeat(6, minmax(0, min(210px, calc((100vh - 200px) / 3)))); }
 .win { margin: 0; min-width: 0; }
 /* a window's screen: the live canvas, or (replay) two film players, one loading behind the other */
-.win .screen { position: relative; aspect-ratio: 2 / 3; background: #050505; border: 1px solid var(--line);
-  cursor: zoom-in; transform-origin: 50% 50%; transition: transform .45s cubic-bezier(.2, .7, .2, 1); }
-.win .screen canvas, .win .screen video { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
-.win .screen video { object-fit: cover; visibility: hidden; }
-.win .screen video.on { visibility: visible; }
-.win.film .screen canvas { visibility: hidden; }
-.win.capturing .screen { border-color: var(--red); }
+.screen { position: relative; aspect-ratio: 2 / 3; background: #050505; border: 1px solid var(--line); }
+.win .screen { cursor: zoom-in; transform-origin: 50% 50%; transition: transform .45s cubic-bezier(.2, .7, .2, 1); }
+.screen canvas, .screen video { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+.screen video { object-fit: cover; visibility: hidden; }
+.screen video.on { visibility: visible; }
+.film .screen canvas { visibility: hidden; }
+.capturing .screen { border-color: var(--red); }
 /* click to zoom: the window grows from its place to the middle of the screen */
 .win .screen.zoomed { z-index: 50; cursor: zoom-out; box-shadow: 0 0 0 1px #fff; }
 .zoom { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .9); opacity: 0; pointer-events: none;

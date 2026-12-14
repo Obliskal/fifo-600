@@ -2,8 +2,9 @@
  * FIFO (600): the web page.
  *
  * Two ways to open it:
- *   GitHub Pages            the memory, sound and log of the GitHub Actions bots, and in
- *                           WINDOW/ each bot's newest visits replayed as 25 fps film
+ *   GitHub Pages            the GitHub Actions bots: the main page scans their pages one by
+ *                           one (graph, sound and captures), WINDOW/ loops each bot's pages
+ *                           as 25 fps film
  *   http://localhost:8765   the same memory, sound and log (fetched from GitHub Pages) and in
  *                           WINDOW/ the 12 bots running live on this Mac
  *
@@ -31,6 +32,7 @@ async function configure() {
     return;
   }
   // opened as a file, or from another local server (VS Code Live Server…): ask server.py
+  if (new URLSearchParams(location.search).has("replay")) return;   // the local demo: its own data/ only
   const param = new URLSearchParams(location.search).get("server");
   const local = location.protocol === "file:" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
   if (!param && !local) return;                             // GitHub Pages: data/ is next to the page
@@ -81,9 +83,8 @@ async function poll() {
   S.version = st.version;
   S.total = st.total_layers;
   showMemory(st, grew);
-  loadSound(st);
+  setPages(st);
   loadLog(st);
-  showCaptures(st);
   showBots(st);
   if (S.route === "windows") buildWall();
 }
@@ -114,54 +115,230 @@ async function showMemory(st, grew) {
   }
 }
 
-// --- the sound: master_loop.wav, looped without a gap; the red playhead follows it ---
+// --- the page scan: the scanner reads the memory one page at a time ---
+//
+// Every 4 s sweep of the red line is one page: the graph and the sound are made from the 12
+// bots' captures of that page, here in the browser, by the recipe of fifo/core.py: page top → bottom is time, left → right is pitch
+// (70 Hz to 17 kHz), and whatever stands out from the page's background is loud. Then the
+// next page, up to the newest one, and round again from the first page GitHub keeps: page 1
+// at first, then 5 pages later for every 30 (at 60 pages: from page 10).
 
-const A = { ctx: null, out: null, src: null, srcGain: null, buf: null, raw: null, rawVersion: null, t0: 0, dur: 4, on: false };
+const SWEEP = 4;                                            // seconds per page
+const ROWS = 128, COLS = 400, RATE = 44100;
+const CIRCLE = ["C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#", "F"];
+const SEMI = { C: 0, "C#": 1, D: 2, "D#": 3, E: 4, F: 5, "F#": 6, G: 7, "G#": 8, A: 9, "A#": 10, B: 11 };
+const loopSafe = (f) => Math.max(Math.round(f * SWEEP) / SWEEP, 1 / SWEEP);   // whole cycles per page
+const FREQS = Array.from({ length: ROWS }, (_, r) => 70 * (17000 / 70) ** (r / (ROWS - 1)));
+const RAW_FREQS = FREQS.map(loopSafe);
+const PHASES = (() => {                                     // fixed start phases: no click per page
+  let a = 600;
+  return FREQS.map(() => { a = (Math.imul(a, 1664525) + 1013904223) >>> 0; return a / 2 ** 32 * 2 * Math.PI; });
+})();
 
-async function loadSound(st) {
-  if (!st.layers) return;
-  try {
-    const r = await fetch(dataUrl("master_loop.wav", st.version));
-    if (!r.ok) return;
-    A.raw = await r.arrayBuffer();
-    A.rawVersion = st.version;
-  } catch { return; }
-  if (A.ctx) await decodeAndPlay();
+function tunedFreqs(key) {                                  // each pitch on a harmonic of the key note
+  const root = 65.40639 * 2 ** (SEMI[key] / 12);
+  return FREQS.map((f) => loopSafe(Math.max(1, Math.round(f / root)) * root));
 }
 
-async function decodeAndPlay() {
-  if (!A.raw) return;
-  const raw = A.raw;
-  A.raw = null;
-  try { A.buf = await A.ctx.decodeAudioData(raw); } catch { return; }
-  A.dur = A.buf.duration;
-  if (A.on) play(A.buf);
+function keyAt(total) {                                     // C, then one fifth up per 600 layers
+  if (total <= 0) return { key: "C", from: "C", mix: 1 };
+  const position = (total - 1) / 600, turn = Math.floor(position), frac = position - turn;
+  const key = CIRCLE[turn % 12], from = turn ? CIRCLE[(turn - 1) % 12] : key;
+  let mix = 1;
+  if (turn && frac < 0.25) { const x = frac / 0.25; mix = x * x * (3 - 2 * x); }
+  return { key, from, mix };
 }
 
-function play(buf) {
-  const ctx = A.ctx, now = ctx.currentTime;
-  const g = ctx.createGain();
-  g.connect(A.out);
-  const s = ctx.createBufferSource();
-  s.buffer = buf;
-  s.loop = true;
-  s.connect(g);
-  if (!A.src) {
-    A.t0 = now + 0.05;
-    s.start(A.t0);
-  } else {
-    // a new memory arrived: switch over exactly at the end of the current loop
-    const at = A.t0 + Math.ceil((now + 0.15 - A.t0) / A.dur) * A.dur;
-    const old = A.src, oldGain = A.srcGain;
-    g.gain.setValueAtTime(0, at - 0.03);
-    g.gain.linearRampToValueAtTime(1, at + 0.03);
-    oldGain.gain.setValueAtTime(1, at - 0.03);
-    oldGain.gain.linearRampToValueAtTime(0, at + 0.03);
-    s.start(at - 0.03, A.dur - 0.03);                       // sample 0 lands exactly on `at`
-    old.stop(at + 0.06);
+const P = { pages: [], byPage: new Map(), data: new Map(), sound: new Map(), strip: [], stripSeen: true,
+  shown: null, loading: null, origin: performance.now() / 1000 };
+
+function setPages(st) {
+  const by = new Map(), rank = {};
+  for (const s of [...(st.latest || [])].sort((a, b) => a.layer - b.layer)) {
+    rank[s.bot] = (rank[s.bot] || 0) + 1;
+    const page = s.page || rank[s.bot];                     // data from before pages were numbered
+    if (!by.has(page)) by.set(page, []);
+    by.get(page).push(s);
   }
-  A.src = s;
-  A.srcGain = g;
+  P.byPage = by;
+  P.pages = [...by.keys()].sort((a, b) => a - b);
+  P.shown = null;                                           // redraw from the new data
+  stripStart(false);
+}
+
+const pageAt = (m) => { const n = P.pages.length; return n ? P.pages[((m % n) + n) % n] : null; };
+const idsOf = (page) => (P.byPage.get(page) || []).map((s) => s.id).join();
+
+function pageData(page) {
+  const key = idsOf(page);
+  if (!P.data.has(key)) {
+    P.data.set(key, loadPage(page));
+    if (P.data.size > 6) P.data.delete(P.data.keys().next().value);
+  }
+  return P.data.get(key);
+}
+
+async function loadPage(page) {
+  const entries = P.byPage.get(page) || [];
+  const mean = new Float32Array(ROWS * COLS), imgs = new Map();
+  let n = 0;
+  await Promise.all(entries.map(async (s) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";                          // GitHub Pages lets the page read it
+    img.alt = "";
+    img.src = dataUrl(s.final);
+    try { await img.decode(); } catch { return; }
+    imgs.set(s.bot, img);
+    try {
+      const layer = layerOf(img);
+      for (let i = 0; i < layer.length; i++) mean[i] += layer[i];
+      n++;
+    } catch { /* a picture the page may not read: shown, but silent */ }
+  }));
+  if (n) for (let i = 0; i < mean.length; i++) mean[i] /= n;
+  return { page, entries, imgs, mean, n, total: Math.max(0, ...entries.map((s) => s.layer)) };
+}
+
+const LAYER = Object.assign(document.createElement("canvas"), { width: ROWS, height: COLS })
+  .getContext("2d", { willReadFrequently: true });
+
+function layerOf(img) {                                     // a capture → loudness, [pitch][time]
+  LAYER.imageSmoothingQuality = "high";
+  LAYER.drawImage(img, 0, 0, ROWS, COLS);
+  const d = LAYER.getImageData(0, 0, ROWS, COLS).data;
+  const grey = new Uint8Array(ROWS * COLS), hist = new Uint32Array(256);
+  for (let i = 0; i < grey.length; i++) {
+    const g = Math.round(d[4 * i] * 0.299 + d[4 * i + 1] * 0.587 + d[4 * i + 2] * 0.114);
+    grey[i] = g;
+    hist[g]++;
+  }
+  let bg = 0;                                               // the page's background: its commonest grey
+  for (let g = 1; g < 256; g++) if (hist[g] > hist[bg]) bg = g;
+  const layer = new Float32Array(ROWS * COLS);
+  for (let y = 0; y < COLS; y++) {
+    for (let x = 0; x < ROWS; x++) layer[x * COLS + y] = Math.min(1, Math.abs(grey[y * ROWS + x] - bg) / 255 * 1.8);
+  }
+  return layer;
+}
+
+const percentile99 = (a) => { const s = Float32Array.from(a).sort(); return s[Math.floor(0.99 * (s.length - 1))]; };
+
+function drawGraph(mean) {                                  // time left → right, low pitch at the bottom
+  const cv = $("#pagegraph"), g = cv.getContext("2d"), im = g.createImageData(COLS, ROWS);
+  const peak = Math.max(percentile99(mean), 1e-3);
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const v = Math.pow(Math.min(1, mean[r * COLS + c] / peak), 0.8) * 235;
+      const o = ((ROWS - 1 - r) * COLS + c) * 4;
+      im.data[o] = im.data[o + 1] = im.data[o + 2] = v;
+      im.data[o + 3] = 255;
+    }
+  }
+  g.putImageData(im, 0, 0);
+  cv.classList.add("ready");
+}
+
+async function showPage(page) {
+  if (P.loading === page) return;
+  P.loading = page;
+  const d = await pageData(page);
+  if (P.loading !== page) return;                           // a newer page was asked for meanwhile
+  P.loading = null;
+  P.shown = page;
+  if (d.n) drawGraph(d.mean);
+  const first = P.pages[0], last = P.pages[P.pages.length - 1];
+  $("#scanlabel").textContent = `SCANNING PAGE ${page} · LOOP ${first}–${last}`;
+}
+
+// the sound of a page: 128 sines (80 % as captured, 20 % tuned to the key), rendered off the
+// main thread, then softly limited like master_loop.wav
+
+function pageSound(d) {
+  const key = d.entries.map((s) => s.id).join();
+  if (!P.sound.has(key)) {
+    P.sound.set(key, renderSound(d));
+    if (P.sound.size > 3) P.sound.delete(P.sound.keys().next().value);
+  }
+  return P.sound.get(key);
+}
+
+async function renderSound(d) {
+  const n = RATE * SWEEP;
+  const oc = new OfflineAudioContext(1, n, RATE);
+  if (!d.n) return oc.startRendering();                     // nothing readable: a silent page
+  const peak = Math.max(percentile99(d.mean), 1e-3);
+  const amp = new Float32Array(ROWS * COLS), busy = new Float32Array(COLS);
+  for (let i = 0; i < amp.length; i++) { amp[i] = Math.min(1, d.mean[i] / peak); busy[i % COLS] += amp[i]; }
+  for (let i = 0; i < amp.length; i++) amp[i] *= 0.22 / (1 + busy[i % COLS] * 0.06);
+  const key = keyAt(d.total);
+  const banks = [[RAW_FREQS, 0.8]];
+  if (key.mix < 1) banks.push([tunedFreqs(key.from), 0.2 * (1 - key.mix)]);
+  banks.push([tunedFreqs(key.key), 0.2 * key.mix]);
+  for (let r = 0; r < ROWS; r++) {
+    const row = amp.subarray(r * COLS, (r + 1) * COLS);
+    if (Math.max(...row) < 1e-4) continue;                  // a silent pitch costs nothing
+    const wave = oc.createPeriodicWave(new Float32Array([0, Math.sin(PHASES[r])]),
+      new Float32Array([0, Math.cos(PHASES[r])]), { disableNormalization: true });
+    for (const [freqs, w] of banks) {
+      if (w <= 0) continue;
+      const curve = new Float32Array(COLS + 1);
+      for (let c = 0; c < COLS; c++) curve[c] = row[c] * w;
+      curve[COLS] = row[0] * w;
+      const o = oc.createOscillator(), g = oc.createGain();
+      o.setPeriodicWave(wave);
+      o.frequency.value = freqs[r];
+      g.gain.setValueCurveAtTime(curve, 0, SWEEP);
+      o.connect(g).connect(oc.destination);
+      o.start(0);
+    }
+  }
+  const buf = await oc.startRendering();
+  const x = buf.getChannelData(0);
+  let top = 0;
+  for (let i = 0; i < n; i++) top = Math.max(top, Math.abs(x[i]));
+  const k = 0.89 / Math.tanh(1.6), fade = Math.round(RATE * 0.008);
+  for (let i = 0; i < n; i++) {
+    let y = Math.tanh(x[i] / (top || 1) * 1.6) * k;
+    if (i < fade) y *= i / fade;                            // 8 ms in and out: pages join softly
+    else if (i >= n - fade) y *= (n - 1 - i) / fade;
+    x[i] = y;
+  }
+  return buf;
+}
+
+const A = { ctx: null, out: null, on: false, t0: 0, T0: 0, next: 0, gen: 0, busy: false, timer: 0,
+  playing: new Set() };
+
+// the scan clock, in seconds: the sound's own clock while it plays, so the red line, the graph
+// and the pictures stay with the sound; otherwise the page's clock, at the same pace
+function scanTime() {
+  if (A.on && A.ctx && A.ctx.state === "running") {
+    const t = A.ctx.currentTime - (A.ctx.outputLatency || A.ctx.baseLatency || 0) - A.t0;
+    return A.T0 + Math.max(0, t);
+  }
+  return performance.now() / 1000 - P.origin;
+}
+
+async function feed() {                                     // keep the next page's sound queued
+  if (!A.on || A.busy || !P.pages.length) return;
+  const gen = A.gen, m = A.next, at = A.t0 + m * SWEEP - A.T0;
+  if (at - A.ctx.currentTime > 1.5) return;
+  A.busy = true;
+  let buf = null;
+  try { buf = await pageSound(await pageData(pageAt(m))); } catch { /* skip this page */ }
+  A.busy = false;
+  if (gen !== A.gen) return;
+  const now = A.ctx.currentTime + 0.02;
+  if (buf && at + SWEEP > now) {
+    const s = A.ctx.createBufferSource();
+    s.buffer = buf;
+    s.connect(A.out);
+    s.start(Math.max(at, now), Math.max(0, now - at));     // late: join it where it already is
+    s.onended = () => A.playing.delete(s);
+    A.playing.add(s);
+  }
+  A.next = m + 1;
+  feed();
 }
 
 async function toggleAudio() {
@@ -172,34 +349,44 @@ async function toggleAudio() {
     A.out.gain.value = 0;
     A.out.connect(A.ctx.destination);
   }
+  const T = scanTime();
   A.on = !A.on;
+  A.gen++;
+  clearInterval(A.timer);
   $("#audio").textContent = A.on ? "AUDIO OFF" : "AUDIO ON";
   $("#audio").classList.toggle("active", A.on);
   if (A.on) {
     await A.ctx.resume();
-    if (A.raw) await decodeAndPlay();
-    else if (A.buf && !A.src) play(A.buf);
+    A.T0 = Math.floor(T / SWEEP) * SWEEP;                   // the page on screen starts again from its top
+    A.t0 = A.ctx.currentTime + 0.3;
+    A.next = Math.round(A.T0 / SWEEP);
+    A.timer = setInterval(feed, 250);
+    feed();
     A.out.gain.setTargetAtTime(vol * vol, A.ctx.currentTime, 0.08);
   } else {
+    P.origin = performance.now() / 1000 - T;                // the scan goes on silently from here
     A.out.gain.setTargetAtTime(0, A.ctx.currentTime, 0.05);
-    setTimeout(() => { if (!A.on) A.ctx.suspend(); }, 400);
+    setTimeout(() => {
+      if (A.on) return;
+      for (const s of A.playing) s.stop();
+      A.playing.clear();
+      A.ctx.suspend();
+    }, 400);
   }
 }
 
-function phase() {
-  if (A.on && A.src && A.ctx.state === "running") {
-    const t = A.ctx.currentTime - (A.ctx.outputLatency || A.ctx.baseLatency || 0) - A.t0;
-    return (((t % A.dur) + A.dur) % A.dur) / A.dur;
+function drawScan() {
+  const graph = S.route === "main" || (S.route === "windows" && W.n === 12);
+  if (graph) {
+    const T = scanTime(), m = Math.floor(T / SWEEP), ph = T / SWEEP - m;
+    if (P.pages.length) {
+      const page = pageAt(m);
+      if (page !== P.shown) showPage(page);
+      pageData(pageAt(m + 1));                              // the next page gets ready meanwhile
+    }
+    $("#playhead").style.transform = `translateX(${ph * ($("#plot").clientWidth - 1)}px)`;
   }
-  return ((performance.now() / 1000) % 4) / 4;              // silent: keep the same 4 s pace
-}
-
-function drawPlayhead() {
-  if (S.route === "main" || (S.route === "windows" && W.n === 12)) {
-    const plot = $("#plot");
-    $("#playhead").style.transform = `translateX(${phase() * (plot.clientWidth - 1)}px)`;
-  }
-  requestAnimationFrame(drawPlayhead);
+  requestAnimationFrame(drawScan);
 }
 
 // --- the last captures ---
@@ -223,43 +410,30 @@ function fmtTime(iso, seconds) {
   return seconds ? `${s}:${pad2(d.getSeconds())}` : s;
 }
 
-const capturesSeen = new IntersectionObserver((entries) => {
-  for (const e of entries) {
-    if (e.isIntersecting && !document.hidden) e.target.play().catch(() => {});
-    else e.target.pause();
-  }
-});
-
-function showCaptures(st) {
+// under the graph: the 12 bots reading their pages, a small replay each, like the windows
+// (every bot loops its pages first to last); click one to open that visit in its window
+function buildStrip() {
   const box = $("#captures");
   box.replaceChildren();
-  const seen = new Set();                                   // each bot's newest capture
-  const latest = [...(st.latest || [])].sort((a, b) => b.layer - a.layer)
-    .filter((s) => !seen.has(s.bot) && seen.add(s.bot));
-  capturesSeen.disconnect();
-  for (const s of latest) {
-    const a = el("a", `cap ${s.status}`);
-    a.href = `#monitoring-4window/${Math.ceil(botNo(s.bot) / 4)}`;
-    a.title = `${s.bot}\n${s.final_url}\nlayer #${s.layer} · ${fmtTime(s.t, true)}`;
-    let pic;
-    if (s.video) {                                  // the newest visit plays as a small film, looping
-      pic = filmPlayer();
-      pic.loop = true;
-      pic.preload = "metadata";
-      pic.poster = dataUrl(s.final);
-      pic.src = dataUrl(s.video);
-      capturesSeen.observe(pic);                    // it only plays while you can see it
-    } else {
-      pic = new Image();
-      pic.alt = "";
-      pic.loading = "lazy";
-      pic.onerror = () => { if (!pic.dataset.retry) { pic.dataset.retry = 1; pic.src = dataUrl(s.final, 1); } };
-      pic.src = dataUrl(s.final);
-    }
-    a.append(pic, el("span", "host", hostOf(s.final_url)),
-      el("span", "state", `BOT${botNo(s.bot)} · ${s.status === "ingested" ? "#" + s.layer : s.code}`));
+  P.strip = BOTS.map((bot, i) => {
+    const a = el("a", "cap");
+    a.href = `#monitoring-4window/${Math.ceil((i + 1) / 4)}`;
+    const parts = screenParts();
+    const url = el("span", "url", "-"), act = el("span", "act", ""), state = el("span", "state", `BOT${i + 1} · `);
+    state.append(act);
+    a.append(parts.screen, url, state);
     box.append(a);
-  }
+    const tile = { bot: i, fig: a, ...parts, act, url, painted: false, scan: null, caption: ["", "", 0],
+      active: () => S.route === "main" && P.strip.includes(tile), shown: () => P.stripSeen };
+    a.onclick = () => { if (tile.scan) W.jump = { page: tile.scan.page, bot: i }; };
+    blank(tile, "NO VISIT YET");
+    return tile;
+  });
+}
+
+function stripStart(all) {
+  if (S.route !== "main") return;
+  for (const tile of P.strip) if (all || !tile.scan) replayNext(tile);
 }
 
 // --- the bots ---
@@ -327,7 +501,7 @@ function logRow(e) {
 
 /* ------------------------------------------------- 3 windows: live and replay */
 
-const W = { n: 4, arg: 1, tiles: [], zoomed: null, images: new Map(), pending: new Map(), decoding: false,
+const W = { n: 4, arg: 1, tiles: [], zoomed: null, jump: null, images: new Map(), pending: new Map(), decoding: false,
   ackWanted: false, live: new Map() };
 
 function visibleBots() {
@@ -368,12 +542,7 @@ function buildWall() {
   wall.replaceChildren();
   W.tiles = visibleBots().map((i) => {
     const fig = el("figure", "win");
-    const screen = el("div", "screen");
-    const canvas = el("canvas");
-    canvas.width = 400;
-    canvas.height = 600;
-    const videos = [filmPlayer(), filmPlayer()];      // two players: the next page loads behind
-    screen.append(canvas, ...videos);
+    const parts = screenParts();
     const name = el("b");                           // "startup_finder_" | "bot10" may wrap here
     const cut = BOTS[i].lastIndexOf("_") + 1;
     name.append(BOTS[i].slice(0, cut), el("wbr"), BOTS[i].slice(cut));
@@ -381,18 +550,34 @@ function buildWall() {
     const url = el("span", "url", "");
     const cap = el("figcaption");
     cap.append(name, act, url);
-    fig.append(screen, cap);
+    fig.append(parts.screen, cap);
     wall.append(fig);
-    const tile = { bot: i, fig, screen, ctx: canvas.getContext("2d"), videos, front: 0, act, url,
-      painted: false, scan: null, caption: ["", "", 0] };
-    screen.onclick = () => (W.zoomed === tile ? unzoom() : zoom(tile));
+    const tile = { bot: i, fig, ...parts, act, url, painted: false, scan: null, caption: ["", "", 0],
+      active: () => S.route === "windows" && !liveWindows() && W.tiles.includes(tile) };
+    tile.screen.onclick = () => (W.zoomed === tile ? unzoom() : zoom(tile));
     blank(tile, liveWindows() ? "STARTING" : "NO VISIT YET");
     const last = W.live.get(i);
     if (liveWindows() && last) { setCaption(tile, last.action, last.url); if (last.bitmap) paint(tile, last.bitmap); }
     return tile;
   });
   replayStart();
+  const jump = W.jump && W.tiles.find((t) => t.bot === W.jump.bot);
+  W.jump = null;
+  if (jump) setTimeout(() => { if (W.tiles.includes(jump)) zoom(jump); }, 150);
 }
+
+// a screen: a canvas (live frames, stills) and two film players, the next page loading behind
+function screenParts() {
+  const screen = el("div", "screen");
+  const canvas = el("canvas");
+  canvas.width = 400;
+  canvas.height = 600;
+  const videos = [filmPlayer(), filmPlayer()];
+  screen.append(canvas, ...videos);
+  return { screen, ctx: canvas.getContext("2d"), videos, front: 0 };
+}
+
+const held = (tile) => S.replayPaused || (tile.shown && !tile.shown());   // paused, or out of sight
 
 function filmPlayer() {
   const v = el("video");
@@ -456,11 +641,12 @@ function replayStop(tile) {
 
 function replayNext(tile) {
   clearTimeout(tile.timer);
-  if (S.route !== "windows" || liveWindows() || !W.tiles.includes(tile)) return replayStop(tile);
+  if (!tile.active()) return replayStop(tile);
   const list = replayList(tile.bot);
   if (!list.length) { replayStop(tile); blank(tile, "NO VISIT YET"); setCaption(tile, "", ""); return; }
   // the page after the one shown last (by layer), so a new run's list simply continues
-  const after = tile.scan ? list.find((s) => s.layer > tile.scan.layer) : null;
+  const after = tile.scan ? list.find((s) => s.layer > tile.scan.layer)
+    : W.jump ? list.find((s) => s.page >= W.jump.page) : null;   // from a click on the main page
   const s = after || list[0];
   tile.scan = s;
   if (s.video && !s.filmBroken) playFilm(tile, s);
@@ -478,14 +664,14 @@ function playFilm(tile, s) {
   quiet(back);
   back.oncanplay = () => {                             // the new page is ready: swap players
     back.oncanplay = null;
-    if (tile.scan !== s || !W.tiles.includes(tile)) return quiet(back);
+    if (tile.scan !== s || !tile.active()) return quiet(back);
     clearTimeout(tile.timer);
     tile.front = 1 - tile.front;
     back.classList.add("on");
     tile.fig.classList.add("film");
     quiet(front);
     setCaption(tile, word || (s.marks && s.marks.length ? s.marks[0][1] : "NAVIGATING"), s.final_url, s.page);
-    if (!S.replayPaused) back.play().catch(() => {});  // muted films may always play by themselves
+    if (!held(tile)) back.play().catch(() => {});      // muted films may always play by themselves
   };
   back.ontimeupdate = () => {                          // the caption follows the film: NAVIGATING …
     if (word || !s.marks || !s.marks.length || tile.videos[tile.front] !== back) return;
@@ -519,19 +705,19 @@ function playStills(tile, s, k) {
     if (W.images.size > 160) W.images.delete(W.images.keys().next().value);
   }
   if (img.complete && img.naturalWidth) paint(tile, img);
-  else img.onload = () => { if (W.tiles.includes(tile) && !liveWindows()) paint(tile, img); };
+  else img.onload = () => { if (tile.active()) paint(tile, img); };
   tile.timer = setTimeout(function step() {
-    if (S.replayPaused) { tile.timer = setTimeout(step, REPLAY_STEP_MS); return; }
+    if (held(tile)) { tile.timer = setTimeout(step, REPLAY_STEP_MS); return; }
     if (k + 1 < seq.length) playStills(tile, s, k + 1);
     else replayNext(tile);
   }, REPLAY_STEP_MS);
 }
 
 function replayPauseAll() {
-  for (const tile of W.tiles) {
+  for (const tile of [...W.tiles, ...P.strip]) {
     const v = tile.videos[tile.front];
     if (!tile.fig.classList.contains("film")) continue;
-    if (S.replayPaused) v.pause();
+    if (held(tile)) v.pause();
     else v.play().catch(() => {});
   }
 }
@@ -712,6 +898,8 @@ function route() {
     W.tiles = [];
     $("#wall").replaceChildren();
   }
+  if (S.route === "main") stripStart(true);
+  else for (const tile of P.strip) replayStop(tile);
   placeShared(windows === 12);
   document.title = windows ? `FIFO (600) · ${windows} WINDOW` : S.route === "documentation" ? "FIFO (600) · DOCUMENTATION" : "FIFO (600)";
   sendWatch();
@@ -736,6 +924,11 @@ function setFolder(open) {
 }
 
 async function start() {
+  if (!$("#pagegraph")) {                               // an older index.html still in the browser's cache
+    const cv = Object.assign(el("canvas"), { id: "pagegraph", width: COLS, height: ROWS });
+    $("#composite").after(cv);
+    $("#playhead").after(Object.assign(el("div"), { id: "scanlabel" }));
+  }
   await configure();
   $("#window-folder").onclick = () => setFolder($("#window-list").hidden);
   $("#audio").onclick = toggleAudio;
@@ -754,21 +947,16 @@ async function start() {
   addEventListener("keydown", (e) => { if (e.key === "Escape") unzoom(); });
   addEventListener("scroll", () => unzoom(), { passive: true });
   addEventListener("resize", () => unzoom(true));
+  buildStrip();
+  new IntersectionObserver(([e]) => { P.stripSeen = e.isIntersecting; replayPauseAll(); }).observe($("#captures"));
   addEventListener("hashchange", route);
   route();
   setLive();
-  requestAnimationFrame(drawPlayhead);
+  requestAnimationFrame(drawScan);
   setInterval(setLive, 30_000);
   await poll();
   setInterval(poll, POLL_MS);
-  document.addEventListener("visibilitychange", () => {
-    sendWatch();
-    for (const v of document.querySelectorAll("#captures video")) {   // films pause while hidden
-      if (document.hidden) v.pause();
-      else { capturesSeen.unobserve(v); capturesSeen.observe(v); }
-    }
-    if (!document.hidden) poll();
-  });
+  document.addEventListener("visibilitychange", () => { sendWatch(); if (!document.hidden) poll(); });
   connect();
 }
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FIFO (600)</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 
@@ -33,7 +33,9 @@
       <div class="yaxis"><span>17 kHz</span><span>70 Hz</span></div>
       <div class="plot" id="plot">
         <img id="composite" alt="">
+        <canvas id="pagegraph" width="400" height="128"></canvas>
         <div id="playhead"></div>
+        <div id="scanlabel"></div>
         <div id="pulse">INGESTED -&gt; SPECTROGRAM</div>
         <div id="empty" hidden>NO MEMORY YET</div>
       </div>
@@ -64,6 +66,6 @@
   </section>
 </main>
 
-<script src="app.js"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>
