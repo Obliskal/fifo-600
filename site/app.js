@@ -16,6 +16,7 @@
 const BOTS = Array.from({ length: 12 }, (_, i) => `startup_finder_bot${i + 1}`);
 const POLL_MS = 5 * 60 * 1000;            // look for a new GitHub run every 5 minutes
 const REPLAY_STEP_MS = 650;
+const FILM_S = 10;                        // a visit film lasts about 10 s (see replayNext)
 const $ = (s) => document.querySelector(s);
 
 /* ---------------------------------------------------------------- 1 setup */
@@ -25,6 +26,8 @@ const $ = (s) => document.querySelector(s);
 const CFG = { live: false, sources: ["data/"], ws: "" };
 
 async function configure() {
+  // ?replay: play the saved pages only, never the live bots (no internet needed)
+  if (new URLSearchParams(location.search).has("replay")) return;
   if (window.FIFO_LIVE) {                                   // served by server.py
     CFG.live = true;
     CFG.sources = [window.FIFO_DATA || "data/", window.FIFO_FALLBACK].filter(Boolean);
@@ -32,7 +35,6 @@ async function configure() {
     return;
   }
   // opened as a file, or from another local server (VS Code Live Server…): ask server.py
-  if (new URLSearchParams(location.search).has("replay")) return;   // the local demo: its own data/ only
   const param = new URLSearchParams(location.search).get("server");
   const local = location.protocol === "file:" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
   if (!param && !local) return;                             // GitHub Pages: data/ is next to the page
@@ -149,8 +151,10 @@ function keyAt(total) {                                     // C, then one fifth
   return { key, from, mix };
 }
 
+// origin: the scan runs on the real clock (one page every SWEEP seconds since 1970), so every
+// visitor sees the same page at the same moment, and opening the page never restarts the loop
 const P = { pages: [], byPage: new Map(), data: new Map(), sound: new Map(), strip: [], stripSeen: true,
-  shown: null, loading: null, origin: performance.now() / 1000 };
+  shown: null, loading: null, origin: (performance.now() - Date.now()) / 1000 };
 
 function setPages(st) {
   const by = new Map(), rank = {};
@@ -613,7 +617,8 @@ function setCaption(tile, action, url, page) {
 }
 
 /* replay (GitHub data): every window loops its bot's pages, filmed at 25 fps, from the first
-   page GitHub keeps to the newest one, then starts again. The next film loads in a second
+   page GitHub keeps to the newest one, then starts again. A window opens where the loop is by
+   the clock (about one page per FILM_S seconds), not at the first page every time. The next film loads in a second
    player behind the one you see, so one page follows the other without a gap. A visit
    without a film (older data, a page that hung) shows its frames or final capture instead. */
 
@@ -646,7 +651,8 @@ function replayNext(tile) {
   if (!list.length) { replayStop(tile); blank(tile, "NO VISIT YET"); setCaption(tile, "", ""); return; }
   // the page after the one shown last (by layer), so a new run's list simply continues
   const after = tile.scan ? list.find((s) => s.layer > tile.scan.layer)
-    : W.jump ? list.find((s) => s.page >= W.jump.page) : null;   // from a click on the main page
+    : W.jump ? list.find((s) => s.page >= W.jump.page)         // from a click on the main page
+    : list[Math.floor(Date.now() / 1000 / FILM_S) % list.length];   // where the loop is by now
   const s = after || list[0];
   tile.scan = s;
   if (s.video && !s.filmBroken) playFilm(tile, s);

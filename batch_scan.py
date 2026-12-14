@@ -43,7 +43,8 @@ from fifo.bots import BOTS, Visit, failure_html, launch, load_sites, new_page, n
 HERE = Path(__file__).resolve().parent
 LOG_CAP = 25_000          # activity.jsonl never grows past this many lines
 RECENT = 400              # lines in logs/recent.jsonl
-MAX_FILMS = 60            # films kept per bot: 12 × 60 = 720, about 155 MB (GitHub Pages holds 1 GB)
+MAX_FILMS = 180           # pages kept per bot: 12 × 180 = 2,160 visits, about 480 MB (GitHub Pages holds 1 GB);
+                          # enough that a Mac copying them (fifo/pages_sync.py) can be offline about an hour
 SCAN_BUDGET_S = 50        # one visit can never take longer than this
 # Playwright films 400×600 at about 1 Mbit/s; this second pass makes it 300×450, ~4× smaller
 SHRINK = ["-vf", "scale=300:450:flags=lanczos", "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
