@@ -16,7 +16,10 @@ into the 600-layer ring, and writes site/data/ back:
     logs/activity.jsonl   one line per scan, the latest 25,000 lines
     logs/archive/         older lines, never deleted: activity-YYYY-MM.jsonl.gz per month
     logs/recent.jsonl     the latest 400 lines, which the web page reads
-    latest/<scan>/        6 working frames + the final frame of each bot's latest scan
+    latest/<scan>/        visit.webm (the visit filmed at 25 fps) + final.jpg (the capture).
+                          The WINDOW pages loop each bot from its first kept page to its newest:
+                          page 1 at first, then 5 pages later for every 30 (at 60 pages: from
+                          page 10), and never more than 60 pages per bot
 """
 
 import argparse
@@ -26,6 +29,7 @@ import json
 import os
 import random
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,8 +43,12 @@ from fifo.bots import BOTS, Visit, failure_html, launch, load_sites, new_page, n
 HERE = Path(__file__).resolve().parent
 LOG_CAP = 25_000          # activity.jsonl never grows past this many lines
 RECENT = 400              # lines in logs/recent.jsonl
-KEEP_SCANS = 12           # full frames are kept for 12 scans: each bot's latest
+MAX_FILMS = 60            # films kept per bot: 12 × 60 = 720, about 155 MB (GitHub Pages holds 1 GB)
 SCAN_BUDGET_S = 50        # one visit can never take longer than this
+# Playwright films 400×600 at about 1 Mbit/s; this second pass makes it 300×450, ~4× smaller
+SHRINK = ["-vf", "scale=300:450:flags=lanczos", "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
+          "-deadline", "realtime",
+          "-cpu-used", "8", "-row-mt", "1", "-an"]
 
 
 # --- state ---------------------------------------------------------------------------
@@ -100,38 +108,82 @@ def archive(folder, lines):
             f.write("\n".join(chunk) + "\n")
 
 
+def first_page(n):
+    """The first of a bot's n pages that the replay still loops over."""
+    return max(1, 5 * (n // 30), n - MAX_FILMS + 1)
+
+
 def host_of(url):
     return (urlparse(url).hostname or url).removeprefix("www.")
 
 
 # --- one bot's work ----------------------------------------------------------------------
 
-async def scan(browser, name, url):
-    """Visit one site; returns (Visit, [6 small JPEG frames])."""
-    frames = []
-    context, page = await new_page(browser)
-
-    async def snap(label):
-        try:
-            frames.append(await page.screenshot(type="jpeg", quality=55, timeout=8000))
-        except PlaywrightError:
-            pass
+async def scan(browser, name, url, film_dir):
+    """Visit one site while filming it. Returns (Visit, the film or None, marks):
+    marks say when each step (NAVIGATING, INSPECTING, ...) starts, for the replay captions."""
+    context, page = await new_page(browser, film_dir)
+    t0 = time.monotonic()
+    marks = []
 
     def on_status(action, detail, at):
-        pass                                      # nobody is watching live on GitHub
+        if not marks or marks[-1][1] != action:
+            marks.append([round(time.monotonic() - t0, 2), action])
 
+    hung = None
     try:
-        return await asyncio.wait_for(visit(page, url, name, on_status, snap), SCAN_BUDGET_S), frames
+        v = await asyncio.wait_for(visit(page, url, name, on_status), SCAN_BUDGET_S)
     except (asyncio.TimeoutError, PlaywrightError) as err:
-        # the page hung or crashed: capture a diagnostic screen on a fresh page instead
-        code = f"TIMEOUT {SCAN_BUDGET_S} s (page never settled)" if isinstance(err, asyncio.TimeoutError) \
+        hung = f"TIMEOUT {SCAN_BUDGET_S} s (page never settled)" if isinstance(err, asyncio.TimeoutError) \
             else str(err).splitlines()[0][:90]
-        return await diagnostic(browser, name, url, code), frames
     finally:
+        await quietly(context.close(), 10)          # closing the page finishes its film
+    film = None
+    if page.video:
         try:
-            await context.close()
+            film = Path(await page.video.path())
         except PlaywrightError:
             pass
+    if hung:
+        # the page hung or crashed: no film of that; a diagnostic screen on a fresh page instead
+        if film:
+            film.unlink(missing_ok=True)
+        return await diagnostic(browser, name, url, hung), None, []
+    return v, film, marks
+
+
+async def quietly(coro, seconds=5):
+    try:
+        await asyncio.wait_for(coro, seconds)
+    except (PlaywrightError, asyncio.TimeoutError):
+        pass
+
+
+def find_ffmpeg():
+    """The ffmpeg that Playwright installs next to Chromium (Linux on GitHub, or this Mac)."""
+    roots = [os.environ.get("PLAYWRIGHT_BROWSERS_PATH"), Path.home() / ".cache" / "ms-playwright",
+             Path.home() / "Library" / "Caches" / "ms-playwright"]
+    for root in roots:
+        if root and Path(root).is_dir():
+            for f in sorted(Path(root).glob("ffmpeg-*/ffmpeg*"), reverse=True):
+                if f.is_file() and os.access(f, os.X_OK):
+                    return f
+    return None
+
+
+async def shrink(ffmpeg, film, dest):
+    """Re-encode the film smaller. If that can't be done it is kept as filmed; no film, no clip."""
+    if not film or not film.exists() or not film.stat().st_size:
+        return None
+    if ffmpeg:
+        proc = await asyncio.create_subprocess_exec(
+            str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", str(film), *SHRINK, str(dest),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        if await proc.wait() == 0 and dest.exists() and dest.stat().st_size > 0:
+            film.unlink(missing_ok=True)
+            return dest
+    shutil.move(film, dest)
+    return dest
 
 
 async def diagnostic(browser, name, url, code):
@@ -173,8 +225,12 @@ async def main():
     lock = asyncio.Lock()
     log_lines, scans = [], []
     audio = core.render(ring)
+    ffmpeg = find_ffmpeg()
+    film_dir = Path(tempfile.mkdtemp(prefix="fifo-films-"))     # raw films never get published
+    print(f"  filming every visit at 25 fps · {'re-encoded with ' + ffmpeg.parent.name if ffmpeg else 'kept as filmed (no ffmpeg found)'}",
+          flush=True)
 
-    async def ingest(name, v, frames):
+    async def ingest(name, v, clip, marks):
         nonlocal audio
         async with lock:
             layer, thumb = core.frame_to_layer(v.final_jpeg)
@@ -186,19 +242,21 @@ async def main():
             scan_id = f"{ring.total:07d}_{name}"
             folder = data / "latest" / scan_id
             folder.mkdir(parents=True, exist_ok=True)
-            names = []
-            for i, jpeg in enumerate(frames):
-                (folder / f"f{i}.jpg").write_bytes(jpeg)
-                names.append(f"latest/{scan_id}/f{i}.jpg")
             (folder / "final.jpg").write_bytes(v.final_jpeg)
+            video = None
+            if clip:
+                shutil.move(clip, folder / "visit.webm")
+                video = f"latest/{scan_id}/visit.webm"
             t = now_iso()
             activity = {"ingested": "INGESTED", "blocked": f"BLOCKED {v.code}",
                         "failed": f"FAILED {v.code}"}[v.status] + f" -> LAYER #{ring.total}"
             state["bots"][name].update(last_visited=v.final_url, last_active=t, activity=activity,
                                        total=state["bots"][name]["total"] + 1)
-            scans.append({"id": scan_id, "bot": name, "url": v.url, "final_url": v.final_url,
+            scans.append({"id": scan_id, "bot": name, "page": state["bots"][name]["total"],
+                          "url": v.url, "final_url": v.final_url,
                           "status": v.status, "code": v.code, "t": t, "layer": ring.total,
-                          "frames": names, "final": f"latest/{scan_id}/final.jpg"})
+                          "frames": [], "final": f"latest/{scan_id}/final.jpg",
+                          "video": video, "marks": marks if video else []})
             line = {"t": t, "run": run, "bot": name, "url": v.url, "host": host, "status": v.status,
                     "code": v.code, "layer": ring.total, "slot": slot, "evicted": evicted,
                     "evicted_host": evicted_host, "entropy": round(entropy, 4), "key": key["key"],
@@ -208,10 +266,11 @@ async def main():
                   f"evicts {('#' + str(evicted)) if evicted else '-':<7} H={entropy:.3f} {host}", flush=True)
 
     async def bot(name):
-        for _ in range(args.scans):
+        for k in range(args.scans):
             url = order.next()
-            v, frames = await scan(browser, name, url)
-            await ingest(name, v, frames)
+            v, film, marks = await scan(browser, name, url, film_dir)
+            clip = await shrink(ffmpeg, film, film_dir / f"{name}-{k}.webm")
+            await ingest(name, v, clip, marks)
 
     async with async_playwright() as p:
         browser, kind = await launch(p, channel=args.channel)
@@ -219,6 +278,7 @@ async def main():
             await asyncio.gather(*(bot(name) for name in bots))
         finally:
             await browser.close()
+            shutil.rmtree(film_dir, ignore_errors=True)
 
     # --- write everything back ---
     ring.save(data / "ring_buffer.npz")
@@ -236,16 +296,24 @@ async def main():
     archives = sorted(f.name for f in (data / "logs" / "archive").glob("*.jsonl.gz")) \
         if (data / "logs" / "archive").exists() else []
 
-    # full frames are kept for each bot's latest scan only (12 bots: 12 scans)
-    latest, seen = [], set()
-    for s in sorted(scans + state["latest"], key=lambda s: s["layer"], reverse=True):
-        if s["bot"] not in seen and len(latest) < KEEP_SCANS:
-            seen.add(s["bot"])
-            latest.append(s)
+    # The WINDOW replay: each bot loops over its pages, from page S to its newest page N.
+    # S is page 1 at first and moves up 5 pages for every 30 (30 pages: from page 5,
+    # 60: from 10, 90: from 15 ...); at most MAX_FILMS pages per bot are kept.
+    missing = [s for s in scans + state["latest"] if "page" not in s]
+    if missing:                                   # visits from before pages were numbered
+        count, page_at = {}, {}
+        for line in lines:
+            rec = json.loads(line)
+            count[rec["bot"]] = count.get(rec["bot"], 0) + 1
+            page_at[(rec["bot"], rec["layer"])] = count[rec["bot"]]
+        for s in missing:
+            s["page"] = page_at.get((s["bot"], s["layer"]), 0)
+    latest = [s for s in sorted(scans + state["latest"], key=lambda s: s["layer"])
+              if s["page"] >= first_page(state["bots"][s["bot"]]["total"])]
     keep = {s["id"] for s in latest}
-    for folder in (data / "latest").iterdir():
-        if folder.name not in keep:
-            shutil.rmtree(folder, ignore_errors=True)
+    for item in (data / "latest").iterdir():
+        if item.name not in keep:
+            shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
     state["latest"] = latest
 
     key = core.key_at(ring.total)

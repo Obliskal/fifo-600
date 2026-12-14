@@ -56,6 +56,11 @@ class Client:
         self.events = deque(maxlen=500)
         self.frames = {}
         self.wake = asyncio.Event()
+        # Flow control: a page that asks for it gets a new batch of frames only after it says
+        # it has drawn the last one. Without it a busy page falls further and further behind
+        # (the browser queues every frame) until the windows look frozen.
+        self.flow = False
+        self.ready = True
 
     def event(self, text):
         self.events.append(text)
@@ -63,8 +68,12 @@ class Client:
 
     def frame(self, bot, text):
         if self.watching:
-            self.frames[bot] = text
+            self.frames[bot] = text                   # only the newest frame of each bot waits
             self.wake.set()
+
+    def drawn(self):
+        self.ready = True
+        self.wake.set()
 
     async def pump(self):
         while not self.ws.closed:
@@ -72,9 +81,14 @@ class Client:
             self.wake.clear()
             while self.events:
                 await self.ws.send_str(self.events.popleft())
+            if not self.frames or (self.flow and not self.ready):
+                continue
             frames, self.frames = self.frames, {}
+            self.ready = False
             for text in frames.values():
                 await self.ws.send_str(text)
+            if self.flow:
+                await self.ws.send_str('{"type": "sent"}')
 
 
 class Hub:
@@ -168,18 +182,20 @@ async def scan(hub, browser, bot, url):
         await cdp.send("Page.startScreencast", SCREENCAST)          # before navigating
         await visit(page, url, BOTS[bot], on_status, slow=opts.headed)
     finally:
+        # clean-up must never hang a bot: Chrome may stop answering for a page it gave up on
         if cdp:
-            try:
-                await cdp.send("Page.stopScreencast")
-                await cdp.detach()
-            except PlaywrightError:
-                pass
-        try:
-            await context.close()
-        except PlaywrightError:
-            pass
+            await quietly(cdp.send("Page.stopScreencast"))
+            await quietly(cdp.detach())
+        await quietly(context.close(), 10)
         if raw:
             await save_video(hub, page, raw)
+
+
+async def quietly(coro, seconds=5):
+    try:
+        await asyncio.wait_for(coro, seconds)
+    except (PlaywrightError, asyncio.TimeoutError):
+        pass
 
 
 async def save_video(hub, page, raw):
@@ -217,8 +233,8 @@ async def bot_loop(hub, browser, bot):
             await asyncio.wait_for(scan(hub, browser, bot, url), VISIT_BUDGET_S)
         except asyncio.TimeoutError:
             hub.status(bot, "BLOCKED", f"TIMEOUT {VISIT_BUDGET_S} s", url)
-        except PlaywrightError as err:
-            hub.status(bot, "BLOCKED", str(err).splitlines()[0][:90], url)
+        except Exception as err:                       # one bad page must never stop a bot for good
+            hub.status(bot, "BLOCKED", (str(err).splitlines() or [type(err).__name__])[0][:90], url)
             await asyncio.sleep(2)
         await asyncio.sleep(1.2 + random.random())
 
@@ -259,8 +275,12 @@ async def ws_handler(request):
                 hub.set_paused(True)
             elif cmd.get("cmd") == "resume":
                 hub.set_paused(False)
+            elif cmd.get("cmd") == "drawn":
+                client.drawn()
             elif cmd.get("cmd") == "watch":
                 client.watching = bool(cmd.get("on"))
+                client.flow = bool(cmd.get("flow"))
+                client.ready = True
                 hub.update_watched()
                 if client.watching:                   # show the last frame of every bot at once
                     for bot, text in hub.last_frame.items():
@@ -360,9 +380,19 @@ async def main():
             f"  {n} bots · {len(urls):,} sites · {hub.browser_name} · {'headed' if opts.headed else 'headless'}"
             + (" · recording" if opts.record_video else "") + f"\n  memory, sound and log from {data_url}"
             + (f" (until it has data: {fallback} on this Mac)" if fallback else ""))
+        gone = asyncio.Event()                         # Chrome crashed or quit
+        browser.on("disconnected", lambda *_: gone.set())
+        bots = asyncio.gather(*(bot_loop(hub, browser, i) for i in range(n)))
+        watchdog = asyncio.ensure_future(gone.wait())
         try:
-            await asyncio.gather(*(bot_loop(hub, browser, i) for i in range(n)))
+            await asyncio.wait({bots, watchdog}, return_when=asyncio.FIRST_COMPLETED)
+            if gone.is_set():
+                log("Chrome went away: stopping, so the service starts a fresh one")
+                raise SystemExit(1)
+            bots.result()
         finally:
+            bots.cancel()
+            watchdog.cancel()
             try:
                 await asyncio.wait_for(browser.close(), timeout=5)   # Chrome may not answer after Ctrl+C
             except (PlaywrightError, asyncio.TimeoutError):

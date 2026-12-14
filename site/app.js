@@ -3,7 +3,7 @@
  *
  * Two ways to open it:
  *   GitHub Pages            the memory, sound and log of the GitHub Actions bots, and in
- *                           WINDOW/ a replay of each bot's latest visit
+ *                           WINDOW/ each bot's newest visits replayed as 25 fps film
  *   http://localhost:8765   the same memory, sound and log (fetched from GitHub Pages) and in
  *                           WINDOW/ the 12 bots running live on this Mac
  *
@@ -223,20 +223,40 @@ function fmtTime(iso, seconds) {
   return seconds ? `${s}:${pad2(d.getSeconds())}` : s;
 }
 
+const capturesSeen = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (e.isIntersecting && !document.hidden) e.target.play().catch(() => {});
+    else e.target.pause();
+  }
+});
+
 function showCaptures(st) {
   const box = $("#captures");
   box.replaceChildren();
-  const latest = [...(st.latest || [])].sort((a, b) => b.layer - a.layer);
+  const seen = new Set();                                   // each bot's newest capture
+  const latest = [...(st.latest || [])].sort((a, b) => b.layer - a.layer)
+    .filter((s) => !seen.has(s.bot) && seen.add(s.bot));
+  capturesSeen.disconnect();
   for (const s of latest) {
     const a = el("a", `cap ${s.status}`);
     a.href = `#monitoring-4window/${Math.ceil(botNo(s.bot) / 4)}`;
     a.title = `${s.bot}\n${s.final_url}\nlayer #${s.layer} · ${fmtTime(s.t, true)}`;
-    const img = new Image();
-    img.alt = "";
-    img.loading = "lazy";
-    img.onerror = () => { if (!img.dataset.retry) { img.dataset.retry = 1; img.src = dataUrl(s.final, 1); } };
-    img.src = dataUrl(s.final);
-    a.append(img, el("span", "host", hostOf(s.final_url)),
+    let pic;
+    if (s.video) {                                  // the newest visit plays as a small film, looping
+      pic = filmPlayer();
+      pic.loop = true;
+      pic.preload = "metadata";
+      pic.poster = dataUrl(s.final);
+      pic.src = dataUrl(s.video);
+      capturesSeen.observe(pic);                    // it only plays while you can see it
+    } else {
+      pic = new Image();
+      pic.alt = "";
+      pic.loading = "lazy";
+      pic.onerror = () => { if (!pic.dataset.retry) { pic.dataset.retry = 1; pic.src = dataUrl(s.final, 1); } };
+      pic.src = dataUrl(s.final);
+    }
+    a.append(pic, el("span", "host", hostOf(s.final_url)),
       el("span", "state", `BOT${botNo(s.bot)} · ${s.status === "ingested" ? "#" + s.layer : s.code}`));
     box.append(a);
   }
@@ -307,7 +327,8 @@ function logRow(e) {
 
 /* ------------------------------------------------- 3 windows: live and replay */
 
-const W = { n: 4, arg: 1, tiles: [], tick: 0, images: new Map(), pending: new Map(), decoding: false, live: new Map() };
+const W = { n: 4, arg: 1, tiles: [], zoomed: null, images: new Map(), pending: new Map(), decoding: false,
+  ackWanted: false, live: new Map() };
 
 function visibleBots() {
   if (W.n === 4) {
@@ -327,8 +348,11 @@ function buildPicker() {
     b.onclick = () => { location.hash = `monitoring-${W.n}window/${value}`; };
     picker.append(b);
   }
-  const note = el("span", null, liveWindows() ? "LIVE FROM THIS MAC"
-    : S.state ? `REPLAY OF EACH BOT'S LATEST VISIT · ${fmtTime(S.state.updated)}` : "NO DATA YET");
+  const pages = (S.state && S.state.latest || []).map((s) => s.page).filter(Boolean);
+  const range = pages.length ? ` ${Math.min(...pages)}–${Math.max(...pages)}` : "";
+  const note = el("span", null, liveWindows() ? "LIVE FROM THIS MAC · CLICK A WINDOW TO ZOOM"
+    : S.state ? `REPLAY · EACH BOT LOOPS ITS PAGES${range}, FIRST TO LAST · 25 FPS · `
+      + fmtTime(S.state.updated) : "NO DATA YET");
   note.style.marginLeft = choices.length ? "auto" : "0";
   picker.append(note);
 }
@@ -337,28 +361,45 @@ const liveWindows = () => CFG.live && S.wsOk;
 
 function buildWall() {
   buildPicker();
+  unzoom(true);
+  for (const tile of W.tiles) replayStop(tile);
   const wall = $("#wall");
   wall.className = `wall n${W.n}`;
   wall.replaceChildren();
   W.tiles = visibleBots().map((i) => {
     const fig = el("figure", "win");
+    const screen = el("div", "screen");
     const canvas = el("canvas");
     canvas.width = 400;
     canvas.height = 600;
-    const name = el("b", null, BOTS[i]);
+    const videos = [filmPlayer(), filmPlayer()];      // two players: the next page loads behind
+    screen.append(canvas, ...videos);
+    const name = el("b");                           // "startup_finder_" | "bot10" may wrap here
+    const cut = BOTS[i].lastIndexOf("_") + 1;
+    name.append(BOTS[i].slice(0, cut), el("wbr"), BOTS[i].slice(cut));
     const act = el("span", "act", "");
     const url = el("span", "url", "");
     const cap = el("figcaption");
     cap.append(name, act, url);
-    fig.append(canvas, cap);
+    fig.append(screen, cap);
     wall.append(fig);
-    const tile = { bot: i, fig, ctx: canvas.getContext("2d"), act, url, painted: false };
+    const tile = { bot: i, fig, screen, ctx: canvas.getContext("2d"), videos, front: 0, act, url,
+      painted: false, scan: null, caption: ["", "", 0] };
+    screen.onclick = () => (W.zoomed === tile ? unzoom() : zoom(tile));
     blank(tile, liveWindows() ? "STARTING" : "NO VISIT YET");
     const last = W.live.get(i);
     if (liveWindows() && last) { setCaption(tile, last.action, last.url); if (last.bitmap) paint(tile, last.bitmap); }
     return tile;
   });
-  replayStep(true);
+  replayStart();
+}
+
+function filmPlayer() {
+  const v = el("video");
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = "auto";
+  return v;
 }
 
 function blank(tile, text) {
@@ -377,40 +418,157 @@ function paint(tile, img) {
   tile.painted = true;
 }
 
-function setCaption(tile, action, url) {
+function setCaption(tile, action, url, page) {
+  tile.caption = [action || "", url || "", page || 0];
   tile.act.textContent = action || "";
-  tile.url.textContent = url ? url.replace(/^https?:\/\//, "") : "";
+  tile.url.textContent = (page ? `P${page} · ` : "") + (url ? url.replace(/^https?:\/\//, "") : "");
   tile.fig.classList.toggle("blocked", /BLOCKED|FAILED/.test(action || ""));
   tile.fig.classList.toggle("capturing", action === "CAPTURING");
+  if (W.zoomed === tile) zoomLabel();
 }
 
-// replay: each bot's 6 working frames, then its final capture (held a little longer)
-function replayStep(force) {
-  if (S.route !== "windows" || liveWindows()) return;
-  if (!force && S.replayPaused) return;
-  if (!force) W.tick++;
-  const scans = {};
-  for (const s of (S.state && S.state.latest) || []) scans[s.bot] = s;
-  for (const tile of W.tiles) {
-    const s = scans[BOTS[tile.bot]];
-    if (!s) { setCaption(tile, "", ""); continue; }
-    const seq = [...s.frames, s.final, s.final, s.final];
-    const k = (W.tick + tile.bot * 2) % seq.length;
-    const n = s.frames.length;
-    const action = s.status !== "ingested" ? (s.status === "failed" ? "FAILED" : "BLOCKED")
-      : k === 0 ? "NAVIGATING" : k >= n ? "CAPTURING" : k >= n - 2 ? "SCROLLING" : "INSPECTING";
-    setCaption(tile, action, s.final_url);
-    const src = dataUrl(seq[k]);
-    let img = W.images.get(src);
-    if (!img) {
-      img = new Image();
-      img.src = src;
-      W.images.set(src, img);
-      if (W.images.size > 160) W.images.delete(W.images.keys().next().value);
-    }
-    if (img.complete && img.naturalWidth) paint(tile, img);
-    else img.onload = () => { if (W.tiles.includes(tile) && !liveWindows()) paint(tile, img); };
+/* replay (GitHub data): every window loops its bot's pages, filmed at 25 fps, from the first
+   page GitHub keeps to the newest one, then starts again. The next film loads in a second
+   player behind the one you see, so one page follows the other without a gap. A visit
+   without a film (older data, a page that hung) shows its frames or final capture instead. */
+
+function replayList(bot) {
+  return ((S.state && S.state.latest) || []).filter((s) => s.bot === BOTS[bot])
+    .sort((a, b) => a.layer - b.layer);
+}
+
+function replayStart() {
+  for (const tile of W.tiles) replayNext(tile);
+}
+
+function quiet(v) {
+  v.onended = v.onerror = v.ontimeupdate = v.oncanplay = null;
+  v.pause();
+  v.classList.remove("on");
+  if (v.hasAttribute("src")) { v.removeAttribute("src"); v.load(); }   // drop the old film
+}
+
+function replayStop(tile) {
+  clearTimeout(tile.timer);
+  for (const v of tile.videos) quiet(v);
+  tile.fig.classList.remove("film");
+}
+
+function replayNext(tile) {
+  clearTimeout(tile.timer);
+  if (S.route !== "windows" || liveWindows() || !W.tiles.includes(tile)) return replayStop(tile);
+  const list = replayList(tile.bot);
+  if (!list.length) { replayStop(tile); blank(tile, "NO VISIT YET"); setCaption(tile, "", ""); return; }
+  // the page after the one shown last (by layer), so a new run's list simply continues
+  const after = tile.scan ? list.find((s) => s.layer > tile.scan.layer) : null;
+  const s = after || list[0];
+  tile.scan = s;
+  if (s.video && !s.filmBroken) playFilm(tile, s);
+  else playStills(tile, s, 0);
+}
+
+function stateWord(s) {
+  return s.status === "failed" ? "FAILED" : s.status === "blocked" ? "BLOCKED" : null;
+}
+
+function playFilm(tile, s) {
+  const front = tile.videos[tile.front];
+  const back = tile.videos[1 - tile.front];
+  const word = stateWord(s);
+  quiet(back);
+  back.oncanplay = () => {                             // the new page is ready: swap players
+    back.oncanplay = null;
+    if (tile.scan !== s || !W.tiles.includes(tile)) return quiet(back);
+    clearTimeout(tile.timer);
+    tile.front = 1 - tile.front;
+    back.classList.add("on");
+    tile.fig.classList.add("film");
+    quiet(front);
+    setCaption(tile, word || (s.marks && s.marks.length ? s.marks[0][1] : "NAVIGATING"), s.final_url, s.page);
+    if (!S.replayPaused) back.play().catch(() => {});  // muted films may always play by themselves
+  };
+  back.ontimeupdate = () => {                          // the caption follows the film: NAVIGATING …
+    if (word || !s.marks || !s.marks.length || tile.videos[tile.front] !== back) return;
+    let action = s.marks[0][1];
+    for (const [t, a] of s.marks) if (t <= back.currentTime) action = a;
+    if (tile.act.textContent !== action) setCaption(tile, action, s.final_url, s.page);
+  };
+  back.onended = () => replayNext(tile);
+  back.onerror = () => {
+    if (tile.scan !== s) return;
+    s.filmBroken = true;
+    quiet(back);
+    playStills(tile, s, 0);
+  };
+  back.src = dataUrl(s.video);
+}
+
+function playStills(tile, s, k) {
+  if (k === 0) { for (const v of tile.videos) quiet(v); tile.fig.classList.remove("film"); }
+  const seq = [...(s.frames || []), s.final, s.final, s.final, s.final];
+  const n = (s.frames || []).length;
+  const word = stateWord(s);
+  setCaption(tile, word || (k === 0 && n ? "NAVIGATING" : k >= n ? "CAPTURING"
+    : k >= n - 2 ? "SCROLLING" : "INSPECTING"), s.final_url, s.page);
+  const src = dataUrl(seq[k]);
+  let img = W.images.get(src);
+  if (!img) {
+    img = new Image();
+    img.src = src;
+    W.images.set(src, img);
+    if (W.images.size > 160) W.images.delete(W.images.keys().next().value);
   }
+  if (img.complete && img.naturalWidth) paint(tile, img);
+  else img.onload = () => { if (W.tiles.includes(tile) && !liveWindows()) paint(tile, img); };
+  tile.timer = setTimeout(function step() {
+    if (S.replayPaused) { tile.timer = setTimeout(step, REPLAY_STEP_MS); return; }
+    if (k + 1 < seq.length) playStills(tile, s, k + 1);
+    else replayNext(tile);
+  }, REPLAY_STEP_MS);
+}
+
+function replayPauseAll() {
+  for (const tile of W.tiles) {
+    const v = tile.videos[tile.front];
+    if (!tile.fig.classList.contains("film")) continue;
+    if (S.replayPaused) v.pause();
+    else v.play().catch(() => {});
+  }
+}
+
+/* click a window: it zooms in from where it is to the middle of the screen (and keeps
+   playing, live or replay); click again, press Esc or scroll, and it goes back */
+
+function zoom(tile) {
+  unzoom(true);
+  const box = tile.screen;
+  const r = box.getBoundingClientRect();
+  const k = Math.min((innerHeight - 110) / r.height, (innerWidth - 80) / r.width);
+  const dx = innerWidth / 2 - (r.left + r.width / 2);
+  const dy = (innerHeight - 30) / 2 - (r.top + r.height / 2);
+  box.classList.add("zoomed");
+  box.style.transform = `translate(${dx}px, ${dy}px) scale(${k})`;
+  W.zoomed = tile;
+  $("#zoom").classList.add("on");
+  zoomLabel();
+}
+
+function unzoom(now) {
+  const tile = W.zoomed;
+  if (!tile) return;
+  W.zoomed = null;
+  $("#zoom").classList.remove("on");
+  tile.screen.style.transform = "";
+  if (now) tile.screen.classList.remove("zoomed");
+  else setTimeout(() => { if (W.zoomed !== tile) tile.screen.classList.remove("zoomed"); }, 450);
+}
+
+function zoomLabel() {
+  const t = W.zoomed;
+  if (!t) return;
+  const [action, url, page] = t.caption;
+  $("#zoom-label").textContent = [BOTS[t.bot], action, page ? `PAGE ${page}` : "",
+    url.replace(/^https?:\/\//, "")].filter(Boolean).join("  ·  ");
 }
 
 // live: frames arrive as JPEG; for each bot only the newest one is decoded
@@ -429,8 +587,7 @@ async function decodeFrames() {
     const [i, data] = W.pending.entries().next().value;
     W.pending.delete(i);
     try {
-      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+      const bitmap = await createImageBitmap(new Blob([base64Bytes(data)], { type: "image/jpeg" }));
       const entry = W.live.get(i);
       if (entry.bitmap) entry.bitmap.close();
       entry.bitmap = bitmap;
@@ -438,6 +595,21 @@ async function decodeFrames() {
     } catch { /* a broken frame: skip it */ }
   }
   W.decoding = false;
+  if (W.ackWanted) ackFrames();
+}
+
+// tell the server this batch is drawn, so it sends the next one (never more than we can draw)
+function ackFrames() {
+  W.ackWanted = false;
+  send({ cmd: "drawn" });
+}
+
+function base64Bytes(data) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(data);
+  const bin = atob(data);
+  const bytes = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+  return bytes;
 }
 
 function liveStatus(m) {
@@ -465,6 +637,7 @@ function connect() {
       sendWatch();
       if (S.route === "windows") buildWall();
     } else if (m.type === "frame") liveFrame(m);
+    else if (m.type === "sent") { W.ackWanted = true; if (!W.decoding) ackFrames(); }
     else if (m.type === "status") liveStatus(m);
     else if (m.type === "paused") { S.livePaused = !!m.value; setPauseLabel(); }
   };
@@ -484,8 +657,11 @@ function send(msg) {
   if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(msg));
 }
 
-// the bots on the Mac only run while a WINDOW page is open
-const sendWatch = () => send({ cmd: "watch", on: S.route === "windows" });
+// the bots on the Mac only run while a WINDOW page is open and can be seen
+const sendWatch = () => {
+  W.ackWanted = false;
+  send({ cmd: "watch", on: S.route === "windows" && !document.hidden, flow: true });
+};
 
 /* ---------------------------------------------------- 4 routes and buttons */
 
@@ -531,6 +707,8 @@ function route() {
     W.arg = +arg || 1;
     buildWall();
   } else {
+    unzoom(true);
+    for (const tile of W.tiles) replayStop(tile);
     W.tiles = [];
     $("#wall").replaceChildren();
   }
@@ -564,17 +742,33 @@ async function start() {
   $("#vol").oninput = () => { if (A.on) A.out.gain.setTargetAtTime((+$("#vol").value) ** 2, A.ctx.currentTime, 0.05); };
   $("#pause").onclick = () => {
     if (liveWindows()) send({ cmd: S.livePaused ? "resume" : "pause" });
-    else { S.replayPaused = !S.replayPaused; setPauseLabel(); }
+    else { S.replayPaused = !S.replayPaused; setPauseLabel(); replayPauseAll(); }
   };
+  const zoomBg = el("div", "zoom");                     // the dark backdrop behind a zoomed window
+  zoomBg.id = "zoom";
+  const zoomText = el("div");
+  zoomText.id = "zoom-label";
+  zoomBg.append(zoomText);
+  zoomBg.onclick = () => unzoom();
+  document.body.append(zoomBg);
+  addEventListener("keydown", (e) => { if (e.key === "Escape") unzoom(); });
+  addEventListener("scroll", () => unzoom(), { passive: true });
+  addEventListener("resize", () => unzoom(true));
   addEventListener("hashchange", route);
   route();
   setLive();
   requestAnimationFrame(drawPlayhead);
-  setInterval(() => replayStep(false), REPLAY_STEP_MS);
   setInterval(setLive, 30_000);
   await poll();
   setInterval(poll, POLL_MS);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+  document.addEventListener("visibilitychange", () => {
+    sendWatch();
+    for (const v of document.querySelectorAll("#captures video")) {   // films pause while hidden
+      if (document.hidden) v.pause();
+      else { capturesSeen.unobserve(v); capturesSeen.observe(v); }
+    }
+    if (!document.hidden) poll();
+  });
   connect();
 }
 
