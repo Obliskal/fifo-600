@@ -1,6 +1,10 @@
-# FIFO (600): every 30 minutes, startup_finder_bot1-12 each visit 5 AI websites.
+# FIFO (600): startup_finder_bot1-12 each visit some AI websites, run after run.
 # Their captures are folded into the 600-layer memory, and the whole site (page + data)
 # is published to the gh-pages branch, which GitHub Pages serves.
+#
+# Each run starts the next one when it ends, so the bots never sit idle. To stop them:
+# Actions > FIFO (600) swarm > ... (top right) > Disable workflow. To start again:
+# Enable workflow, then Run workflow. The 30-minute schedule is only a backup.
 name: FIFO (600) swarm
 
 on:
@@ -9,11 +13,15 @@ on:
   workflow_dispatch:
     inputs:
       scans:
-        description: "Sites per bot this run (12 bots, so 5 = 60 new layers)"
-        default: "5"
+        description: "Sites (pages) per bot in each run: 10 takes about 8 minutes, 50 about 25"
+        default: "10"
+      keep_going:
+        description: "Start the next run when this one ends: yes or no"
+        default: "yes"
 
 permissions:
   contents: write            # to push the gh-pages branch
+  actions: write             # to start the next run
 
 concurrency:
   group: fifo-600-swarm      # never two runs at once: each one builds on the last one's memory
@@ -22,7 +30,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Check out main
         uses: actions/checkout@v5
@@ -50,7 +58,7 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Scan
-        run: python -u batch_scan.py --scans "${{ inputs.scans || '5' }}"
+        run: python -u batch_scan.py --scans "${{ inputs.scans || '10' }}"
 
       - name: Publish site/ to gh-pages
         env:
@@ -65,3 +73,13 @@ jobs:
           git commit -q -m "FIFO (600) run ${{ github.run_number }}"
           # one commit, no history: the branch never grows
           git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+
+      - name: Start the next run
+        # GitHub never starts a run from a run, except this way (workflow_dispatch). At most one
+        # run waits behind the one going (concurrency above), so clicks never pile up.
+        if: success() && inputs.keep_going != 'no'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run swarm.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f scans="${{ inputs.scans || '10' }}" -f keep_going=yes
