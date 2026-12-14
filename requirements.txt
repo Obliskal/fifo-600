@@ -1,0 +1,5 @@
+# FIFO (600): used by GitHub Actions (batch_scan.py) and by the live view on your Mac (server.py)
+playwright>=1.48
+numpy>=1.26
+pillow>=10.0
+aiohttp>=3.10
