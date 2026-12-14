@@ -108,9 +108,9 @@ def archive(folder, lines):
             f.write("\n".join(chunk) + "\n")
 
 
-def first_page(n):
+def first_page(n, cap=MAX_FILMS):
     """The first of a bot's n pages that the replay still loops over."""
-    return max(1, 5 * (n // 30), n - MAX_FILMS + 1)
+    return max(1, 5 * (n // 30), n - cap + 1)
 
 
 def host_of(url):
@@ -187,13 +187,32 @@ async def shrink(ffmpeg, film, dest):
 
 
 async def diagnostic(browser, name, url, code):
-    context, page = await new_page(browser)
+    jpeg = None
     try:
-        await page.set_content(failure_html(name, url, code, -1, time.strftime("%H:%M:%S"), SCAN_BUDGET_S * 1000))
-        jpeg = await page.screenshot(type="jpeg", quality=80)
-    finally:
-        await context.close()
+        context, page = await asyncio.wait_for(new_page(browser), 15)
+        try:
+            await page.set_content(failure_html(name, url, code, -1, time.strftime("%H:%M:%S"), SCAN_BUDGET_S * 1000),
+                                   timeout=10000)
+            jpeg = await page.screenshot(type="jpeg", quality=80, timeout=10000)
+        finally:
+            await quietly(context.close(), 10)
+    except (PlaywrightError, asyncio.TimeoutError):
+        pass
+    if jpeg is None:                                # the browser is too busy even for that: a plain card
+        jpeg = plain_card(name, url, code)
     return Visit(url, url, "failed", code, jpeg, now_iso(), SCAN_BUDGET_S * 1000)
+
+
+def plain_card(name, url, code):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (400, 600), (5, 5, 5))
+    d = ImageDraw.Draw(img)
+    for i, line in enumerate([name, "", url[:56], "", str(code)[:56]]):
+        d.text((20, 40 + 18 * i), line, fill=(255, 40, 40) if i == 4 else (200, 200, 200))
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=80)
+    return buf.getvalue()
 
 
 # --- the run ---------------------------------------------------------------------------
@@ -203,6 +222,10 @@ async def main():
     ap.add_argument("--scans", type=int, default=1, help="sites per bot this run (default 1)")
     ap.add_argument("--bots", type=int, default=len(BOTS), help="how many bots (default 12)")
     ap.add_argument("--data", default=str(HERE / "site" / "data"))
+    ap.add_argument("--parallel", type=int, default=len(BOTS),
+                    help="bots visiting at the same moment (default all 12; fewer is gentler on a laptop)")
+    ap.add_argument("--max-films", type=int, default=MAX_FILMS,
+                    help=f"films kept per bot (default {MAX_FILMS}; GitHub Pages holds 1 GB, a Mac far more)")
     ap.add_argument("--targets", default=str(HERE / "targets" / "sites.txt"))
     ap.add_argument("--channel", default=os.environ.get("FIFO_CHANNEL"), help="e.g. chrome")
     args = ap.parse_args()
@@ -265,11 +288,19 @@ async def main():
             print(f"  {name:<20} {v.status:<8} {v.code:<28} #{ring.total:<6} slot {slot:<3} "
                   f"evicts {('#' + str(evicted)) if evicted else '-':<7} H={entropy:.3f} {host}", flush=True)
 
+    gate = asyncio.Semaphore(max(1, args.parallel))
+
     async def bot(name):
         for k in range(args.scans):
             url = order.next()
-            v, film, marks = await scan(browser, name, url, film_dir)
-            clip = await shrink(ffmpeg, film, film_dir / f"{name}-{k}.webm")
+            try:
+                async with gate:                    # at most --parallel bots visit at the same moment
+                    v, film, marks = await scan(browser, name, url, film_dir)
+                    clip = await shrink(ffmpeg, film, film_dir / f"{name}-{k}.webm")
+            except Exception as e:                  # one bad page never stops the other bots
+                print(f"  {name:<20} skipped  {type(e).__name__}: {str(e).splitlines()[0][:60]}  {host_of(url)}",
+                      flush=True)
+                continue
             await ingest(name, v, clip, marks)
 
     async with async_playwright() as p:
@@ -309,7 +340,7 @@ async def main():
         for s in missing:
             s["page"] = page_at.get((s["bot"], s["layer"]), 0)
     latest = [s for s in sorted(scans + state["latest"], key=lambda s: s["layer"])
-              if s["page"] >= first_page(state["bots"][s["bot"]]["total"])]
+              if s["page"] >= first_page(state["bots"][s["bot"]]["total"], args.max_films)]
     keep = {s["id"] for s in latest}
     for item in (data / "latest").iterdir():
         if item.name not in keep:
