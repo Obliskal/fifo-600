@@ -1,0 +1,67 @@
+# FIFO (600): every 30 minutes, startup_finder_bot1-12 each visit 5 AI websites.
+# Their captures are folded into the 600-layer memory, and the whole site (page + data)
+# is published to the gh-pages branch, which GitHub Pages serves.
+name: FIFO (600) swarm
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      scans:
+        description: "Sites per bot this run (12 bots, so 5 = 60 new layers)"
+        default: "5"
+
+permissions:
+  contents: write            # to push the gh-pages branch
+
+concurrency:
+  group: fifo-600-swarm      # never two runs at once: each one builds on the last one's memory
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v5
+
+      - name: Bring back the memory from gh-pages
+        run: |
+          # the memory lives only on gh-pages: ignore any data folder uploaded to main
+          rm -rf site/data
+          mkdir -p site/data
+          if git fetch --depth=1 origin gh-pages 2>/dev/null; then
+            git archive FETCH_HEAD data | tar -x -C site/
+            echo "restored: $(du -sh site/data | cut -f1)"
+          else
+            echo "no gh-pages branch yet: this is the first run, the memory starts empty"
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Scan
+        run: python -u batch_scan.py --scans "${{ inputs.scans || '5' }}"
+
+      - name: Publish site/ to gh-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd site
+          touch .nojekyll
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "FIFO (600) run ${{ github.run_number }}"
+          # one commit, no history: the branch never grows
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
