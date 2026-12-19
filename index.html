@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FIFO (600)</title>
+<link rel="stylesheet" href="style.css?v=9">
+</head>
+<body>
+
+<header id="top">
+  <a class="brand" href="#">FIFO (600)</a>
+  <span id="live" class="live off" title=""><i></i><b>…</b></span>
+  <span class="gap"></span>
+  <button id="pause" type="button">PAUSE BOTS</button>
+  <button id="audio" type="button">AUDIO ON</button>
+  <label class="vol">VOL <input id="vol" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+</header>
+
+<nav id="side">
+  <button class="folder" id="window-folder" type="button" aria-expanded="false">WINDOW/</button>
+  <ul id="window-list" hidden>
+    <li><a href="#monitoring-4window">4 WINDOW</a></li>
+    <li><a href="#monitoring-12window">12 WINDOW</a></li>
+  </ul>
+  <a class="item" href="#documentation">DOCUMENTATION</a>
+</nav>
+
+<main>
+  <!-- the main page: the accumulated memory, the last captures, the log -->
+  <section id="view-main" class="view">
+    <div class="memory">
+      <div class="yaxis"><span>17 kHz</span><span>70 Hz</span></div>
+      <div class="plot" id="plot">
+        <img id="composite" alt="">
+        <canvas id="pagegraph" width="400" height="128"></canvas>
+        <div id="playhead"></div>
+        <div id="scanlabel"></div>
+        <div id="pulse">INGESTED -&gt; SPECTROGRAM</div>
+        <div id="empty" hidden>NO MEMORY YET</div>
+      </div>
+      <div></div>
+      <div class="xaxis"><span>PAGE TOP</span><span></span><span>PAGE BOTTOM</span></div>
+    </div>
+
+    <div id="captures" class="captures"></div>
+
+    <div class="table"><table id="bots" class="bots">
+      <thead><tr><th>BOT NAME</th><th>LAST VISITED</th><th>TOTAL PAGES VISITED</th><th>LAST ACTIVE</th><th>ACTIVITY</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+
+    <div id="log" class="log"></div>
+  </section>
+
+  <!-- WINDOW/: watch the bots. -->
+  <section id="view-windows" class="view" hidden>
+    <div id="picker" class="picker"></div>
+    <div id="wall" class="wall"></div>
+    <div id="below" class="below"></div>
+  </section>
+
+  <!-- DOCUMENTATION: empty for now -->
+  <section id="view-documentation" class="view doc" hidden>
+  </section>
+</main>
+
+<script src="app.js?v=9"></script>
+</body>
+</html>
